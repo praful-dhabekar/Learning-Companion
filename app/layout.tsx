@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import GoogleAnalytics from "@/components/GoogleAnalytics";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -22,6 +23,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         suppressHydrationWarning
         className="bg-zinc-950 text-slate-100 font-[Inter,system-ui,sans-serif] antialiased min-h-screen"
       >
+        {/* Google Analytics 4 — Google Service integration */}
+        <GoogleAnalytics />
         <div className="bg-mesh" aria-hidden="true" />
         {children}
       </body>
