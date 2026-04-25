@@ -3,14 +3,63 @@ import { NextRequest, NextResponse } from "next/server";
 
 /**
  * POST /api/learn
- * body: { action: "explain" | "quiz", topic, difficulty, skillLevel, recentMistakes? }
+ * body: { action: "explain" | "quiz", topic, difficulty, skillLevel, recentMistakes?, goal? }
  *
  * Reads the Gemini API key from the X-Gemini-Key header (user-supplied via UI settings)
  * or falls back to the GEMINI_API_KEY env var. Gemini is kept stateless — all user
  * state is owned by the client.
+ *
+ * Google Services used:
+ * - Google Gemini 2.5 Flash (generative AI for explanations and quizzes)
+ * - Google Cloud Run (serverless container hosting)
+ * - Google Artifact Registry (container image storage)
+ * - Google Cloud Build (CI/CD pipeline)
  */
+
+// ── In-memory rate limiter (per IP, per minute) ──────────────────────────────
+const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
+const RATE_LIMIT = 30; // max requests per window
+const RATE_WINDOW_MS = 60_000; // 1 minute
+
+function checkRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = rateLimitMap.get(ip);
+
+  if (!entry || now > entry.resetAt) {
+    rateLimitMap.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    return true;
+  }
+
+  if (entry.count >= RATE_LIMIT) return false;
+  entry.count++;
+  return true;
+}
+
+// ── Input sanitization ───────────────────────────────────────────────────────
+function sanitizeString(input: string, maxLength = 500): string {
+  return input
+    .replace(/<[^>]*>/g, "") // strip HTML tags
+    .replace(/[<>'"`;]/g, "") // remove dangerous characters
+    .trim()
+    .slice(0, maxLength);
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+// ── Route handler ────────────────────────────────────────────────────────────
 export async function POST(req: NextRequest) {
   try {
+    // Rate limiting
+    const clientIp = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+    if (!checkRateLimit(clientIp)) {
+      return NextResponse.json(
+        { error: "Too many requests. Please wait a moment and try again." },
+        { status: 429 }
+      );
+    }
+
     // Prefer user-supplied key from header, fall back to server env var
     const apiKey = req.headers.get("X-Gemini-Key")?.trim() || process.env.GEMINI_API_KEY || "";
 
@@ -22,12 +71,20 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { action, topic, difficulty = 0.3, skillLevel = 30, recentMistakes = [] } = body;
+    const action = sanitizeString(body.action || "", 20);
+    const topic = sanitizeString(body.topic || "", 200);
+    const difficulty = clamp(Number(body.difficulty) || 0.3, 0, 1);
+    const skillLevel = clamp(Number(body.skillLevel) || 30, 0, 100);
+    const goal = sanitizeString(body.goal || "", 300);
+    const recentMistakes: string[] = Array.isArray(body.recentMistakes)
+      ? body.recentMistakes.slice(0, 5).map((m: unknown) => sanitizeString(String(m), 100))
+      : [];
 
     if (!action || !topic) {
       return NextResponse.json({ error: "Missing required fields: action, topic" }, { status: 400 });
     }
 
+    // Initialize Google Gemini AI service
     const genAI = new GoogleGenerativeAI(apiKey);
     const model = genAI.getGenerativeModel({
       model: "gemini-2.5-flash",
@@ -37,16 +94,17 @@ export async function POST(req: NextRequest) {
       },
     });
 
-
     let prompt = "";
 
     if (action === "explain") {
       const depth = difficulty < 0.3 ? "simple, concrete, avoid jargon" : difficulty < 0.6 ? "clear with examples and relevant terms" : "technical, in-depth, include edge cases";
       const mistakesLine = recentMistakes.length > 0 ? `Address these recent misconceptions: ${recentMistakes.slice(0, 3).join("; ")}.` : "";
+      const goalLine = goal ? `User's learning goal: ${goal}.` : "";
 
       prompt = `You are an expert adaptive tutor. Output ONLY valid JSON, no markdown.
 Topic: "${topic}"
 User skill: ${skillLevel}/100 | Difficulty: ${difficulty.toFixed(2)} | Depth: ${depth}
+${goalLine}
 ${mistakesLine}
 
 Return this exact JSON shape:
